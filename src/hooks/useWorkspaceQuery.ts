@@ -39,6 +39,35 @@ interface CreateRowInput {
   assignee: string;
 }
 
+const PREFS_STORAGE_KEY = "rtcg_workspace_prefs_v1";
+
+function loadSavedPrefs(): {
+  roomId?: string;
+  userName?: string;
+  viewMode?: "split" | "grid" | "kanban";
+} | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePrefs(prefs: {
+  roomId: string;
+  userName: string;
+  viewMode: "split" | "grid" | "kanban";
+}) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function useWorkspaceQuery() {
   const queryClient = useQueryClient();
 
@@ -51,6 +80,9 @@ export function useWorkspaceQuery() {
   const categoryFilter = useWorkspaceStore((s) => s.categoryFilter);
 
   const setConnected = useWorkspaceStore((s) => s.setConnected);
+  const setRoomId = useWorkspaceStore((s) => s.setRoomId);
+  const setUserName = useWorkspaceStore((s) => s.setUserName);
+  const setViewMode = useWorkspaceStore((s) => s.setViewMode);
   const hydrateWorkspace = useWorkspaceStore((s) => s.hydrateWorkspace);
   const mergeRowsPage = useWorkspaceStore((s) => s.mergeRowsPage);
   const setPresenceList = useWorkspaceStore((s) => s.setPresenceList);
@@ -65,7 +97,94 @@ export function useWorkspaceQuery() {
   const applyRemoteRowUpdate = useWorkspaceStore((s) => s.applyRemoteRowUpdate);
   const applyRemoteRowCreate = useWorkspaceStore((s) => s.applyRemoteRowCreate);
 
-  // TanStack Query tracks room synchronization metadata & triggers page hydration
+  // Restore saved room, name, and viewMode on mount
+  useEffect(() => {
+    const saved = loadSavedPrefs();
+    if (!saved) return;
+    if (saved.roomId) setRoomId(saved.roomId);
+    if (saved.userName) setUserName(saved.userName);
+    if (saved.viewMode) setViewMode(saved.viewMode);
+  }, [setRoomId, setUserName, setViewMode]);
+
+  // Persist room, name, and viewMode changes in localStorage
+  useEffect(() => {
+    savePrefs({
+      roomId,
+      userName: user.name,
+      viewMode,
+    });
+  }, [roomId, user.name, viewMode]);
+
+  const fetchFromRestApi = useCallback(
+    async (offset: number, limit: number) => {
+      const params = new URLSearchParams({
+        roomId,
+        offset: String(offset),
+        limit: String(limit),
+        search: searchQuery,
+        statusFilter,
+        categoryFilter,
+      });
+      const res = await fetch(`/api/records?${params.toString()}`);
+      if (!res.ok) {
+        throw new Error("Failed to fetch ledger records");
+      }
+      const data = (await res.json()) as {
+        roomId: string;
+        totalCount: number;
+        offset: number;
+        limit: number;
+        rows: LedgerRecord[];
+      };
+
+      const currentState = useWorkspaceStore.getState();
+      if (currentState.orderedIds.length === 0 && offset === 0) {
+        hydrateWorkspace({
+          roomId: data.roomId,
+          totalCount: data.totalCount,
+          sampleRows: data.rows,
+          presence: [
+            {
+              clientId: user.clientId,
+              name: user.name,
+              role: user.role,
+              color: user.color,
+              roomId: data.roomId,
+              activeView: viewMode,
+              focusedRowId: selectedRowId,
+              lastSeen: Date.now(),
+            },
+          ],
+          recentActivity: [
+            {
+              id: `act-rest-${Date.now()}`,
+              roomId: data.roomId,
+              actorName: "Ledger API",
+              actorColor: "#38bdf8",
+              summary: `Loaded ${data.totalCount.toLocaleString()} records for room "${data.roomId}"`,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+      } else {
+        mergeRowsPage(data.rows, data.totalCount);
+      }
+
+      return data;
+    },
+    [
+      roomId,
+      searchQuery,
+      statusFilter,
+      categoryFilter,
+      user,
+      viewMode,
+      selectedRowId,
+      hydrateWorkspace,
+      mergeRowsPage,
+    ]
+  );
+
   const roomQuery = useQuery({
     queryKey: [
       "workspace-room",
@@ -76,18 +195,17 @@ export function useWorkspaceQuery() {
     ],
     queryFn: async () => {
       const socket = getWorkspaceSocket();
-      socket.emit("workspace:request-page", {
-        roomId,
-        offset: 0,
-        limit: 400,
-        search: searchQuery,
-        statusFilter,
-        categoryFilter,
-      });
-      return {
-        roomId,
-        requestedAt: Date.now(),
-      };
+      if (socket.connected) {
+        socket.emit("workspace:request-page", {
+          roomId,
+          offset: 0,
+          limit: 400,
+          search: searchQuery,
+          statusFilter,
+          categoryFilter,
+        });
+      }
+      return fetchFromRestApi(0, 400);
     },
     staleTime: 1000 * 30,
     refetchOnWindowFocus: false,
@@ -189,6 +307,8 @@ export function useWorkspaceQuery() {
 
     if (socket.connected) {
       handleConnect();
+    } else {
+      void fetchFromRestApi(0, 400);
     }
 
     return () => {
@@ -213,6 +333,7 @@ export function useWorkspaceQuery() {
     confirmMutation,
     applyRemoteRowUpdate,
     applyRemoteRowCreate,
+    fetchFromRestApi,
   ]);
 
   useEffect(() => {
@@ -229,16 +350,19 @@ export function useWorkspaceQuery() {
   const requestPage = useCallback(
     (offset: number, limit = 500) => {
       const socket = getWorkspaceSocket();
-      socket.emit("workspace:request-page", {
-        roomId,
-        offset,
-        limit,
-        search: searchQuery,
-        statusFilter,
-        categoryFilter,
-      });
+      if (socket.connected) {
+        socket.emit("workspace:request-page", {
+          roomId,
+          offset,
+          limit,
+          search: searchQuery,
+          statusFilter,
+          categoryFilter,
+        });
+      }
+      void fetchFromRestApi(offset, limit);
     },
-    [roomId, searchQuery, statusFilter, categoryFilter]
+    [roomId, searchQuery, statusFilter, categoryFilter, fetchFromRestApi]
   );
 
   const updateRowMutation = useMutation<
@@ -252,17 +376,24 @@ export function useWorkspaceQuery() {
         .toString(36)
         .slice(2, 8)}`;
       const socket = getWorkspaceSocket();
-      socket.emit("workspace:update-row", {
-        roomId,
-        rowId,
-        patch,
-        actor: {
-          clientId: user.clientId,
-          name: user.name,
-          color: user.color,
-        },
-        clientMutationId,
-      });
+      if (socket.connected) {
+        socket.emit("workspace:update-row", {
+          roomId,
+          rowId,
+          patch,
+          actor: {
+            clientId: user.clientId,
+            name: user.name,
+            color: user.color,
+          },
+          clientMutationId,
+        });
+      } else {
+        const updatedRow = useWorkspaceStore.getState().recordsById[rowId];
+        if (updatedRow) {
+          confirmMutation(clientMutationId, updatedRow, false);
+        }
+      }
       return { clientMutationId };
     },
     onMutate: ({ rowId, patch }) => {
@@ -290,16 +421,28 @@ export function useWorkspaceQuery() {
         .toString(36)
         .slice(2, 8)}`;
       const socket = getWorkspaceSocket();
-      socket.emit("workspace:create-row", {
-        roomId,
-        draft,
-        actor: {
-          clientId: user.clientId,
-          name: user.name,
-          color: user.color,
-        },
-        clientMutationId,
-      });
+      if (socket.connected) {
+        socket.emit("workspace:create-row", {
+          roomId,
+          draft,
+          actor: {
+            clientId: user.clientId,
+            name: user.name,
+            color: user.color,
+          },
+          clientMutationId,
+        });
+      } else {
+        const tempId = `temp-${clientMutationId}`;
+        const existing = useWorkspaceStore.getState().recordsById[tempId];
+        if (existing) {
+          confirmMutation(
+            clientMutationId,
+            { ...existing, id: `rec-${Date.now()}`, code: "FIN-LIVE" },
+            true
+          );
+        }
+      }
       return { clientMutationId };
     },
     onMutate: (draft) => {
