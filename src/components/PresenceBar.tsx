@@ -2,7 +2,7 @@
 
 import React from "react";
 import { AnimatePresence } from "framer-motion";
-import { Activity, Eye, Radio, Users, Wifi, WifiOff } from "lucide-react";
+import { Activity, Cloud, Eye, Radio, Users, Wifi } from "lucide-react";
 import { PresencePillMotion } from "@/components/motion/WorkspaceMotion";
 import { useWorkspaceStore } from "@/store/useWorkspaceStore";
 
@@ -26,15 +26,15 @@ export function PresenceBar() {
           className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
             connected
               ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-              : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+              : "bg-sky-500/15 text-sky-300 border border-sky-500/30"
           }`}
         >
           {connected ? (
             <Wifi className="h-3.5 w-3.5" />
           ) : (
-            <WifiOff className="h-3.5 w-3.5" />
+            <Cloud className="h-3.5 w-3.5" />
           )}
-          {connected ? "Socket.IO Live" : "Reconnecting"}
+          {connected ? "Socket.IO Live" : "Cloud Ledger Live"}
         </span>
 
         <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-800/90 px-2.5 py-1 font-mono text-sky-300">
